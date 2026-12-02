@@ -1,5 +1,5 @@
 """Input contract for 行道树树池雨后排水巡线."""
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 SLUG = 'yangyang-street-tree-medoids'
@@ -22,11 +22,47 @@ class Observation(BaseModel):
     water_10min_mm: float = Field(ge=0, le=350)
     water_30min_mm: float = Field(ge=0, le=350)
     grate_cover_pct: float = Field(ge=0, le=100)
+    gauge_id: str | None = Field(None, min_length=1, max_length=48, pattern=r"^[A-Za-z0-9._-]+$")
+
+
+class GaugeOffset(BaseModel):
+    """Alternative zero-points a borrowed staff gauge might actually have carried."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
+    gauge_id: str = Field(min_length=1, max_length=48, pattern=r"^[A-Za-z0-9._-]+$")
+    offsets_mm: list[float] = Field(min_length=1, max_length=4)
+
+    @field_validator("offsets_mm")
+    @classmethod
+    def bounded_and_distinct(cls, values):
+        if any(abs(value) > 80 for value in values):
+            raise ValueError("A gauge zero-point offset must stay within +/-80 mm of the nominal scale.")
+        if len(set(values)) != len(values):
+            raise ValueError("Each candidate offset for one gauge must be distinct.")
+        return values
 
 
 class Parameters(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
     profile_count: int = Field(3, ge=2, le=6)
+    # Readings from the same borrowed gauge share one bias; every candidate combination is a scenario.
+    gauges: list[GaugeOffset] = Field(default_factory=list, max_length=12)
+    max_scenarios: int = Field(16, ge=1, le=64)
+
+    @model_validator(mode="after")
+    def unique_gauges(self):
+        names = [gauge.gauge_id for gauge in self.gauges]
+        if len(set(names)) != len(names):
+            raise ValueError("Each borrowed gauge may appear only once in the uncertainty set.")
+        return self
+
+
+class CalibrationInput(BaseModel):
+    """A late staff-gauge correction replacing one candidate offset for a batch."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
+    gauge_id: str = Field(min_length=1, max_length=48, pattern=r"^[A-Za-z0-9._-]+$")
+    previous_offset_mm: float = Field(ge=-80, le=80)
+    corrected_offset_mm: float = Field(ge=-80, le=80)
+    note: str = Field(min_length=4, max_length=400)
 
 
 def normalize(rows):

@@ -25,7 +25,7 @@ def decide(run_id, actor_id, data):
         if run["state"] != RunState.SUCCEEDED:
             raise Problem(409, "run_not_complete", "Review requires a successful run.")
         if data.verdict == Verdict.APPROVE and not run["report"]["handoff"]["eligible"]:
-            raise Problem(409, "gate_not_met", "The reported value did not meet the handoff rule.")
+            raise Problem(409, "gate_not_met", "The worst gauge-offset scenario did not meet the handoff rule.")
         review = reviews.create(conn, run_id, actor_id, data)
         audit.record(conn, actor_id, "review.finalized", run_id, {"verdict": data.verdict.value})
         return review

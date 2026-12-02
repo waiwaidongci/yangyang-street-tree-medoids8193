@@ -55,6 +55,45 @@ curl --fail http://127.0.0.1:18297/api/auth/login \
 
 验证时可下调停靠容量到 0，确认表为空且候选全部保留待派发；把观察容量调到 4，确认按街段及桩号递增导出；将随访深度增至高于起始值，确认作业失败。
 
+## 借尺零点偏差与清掏单
+
+雨后巡护员分两次读数，几次借来的水尺各自带有可能的零点偏差。在 `POST /api/runs` 的 `parameters` 中给出每把尺的候选偏差：
+
+```json
+{
+  "dataset_id": "...",
+  "parameters": {
+    "profile_count": 3,
+    "gauges": [
+      {"gauge_id": "staff-a", "offsets_mm": [-5, 0, 5]},
+      {"gauge_id": "staff-b", "offsets_mm": [-3, 0, 3]}
+    ],
+    "max_scenarios": 16
+  }
+}
+```
+
+同一把尺的所有读数共用一个偏差；每条观测的 `gauge_id` 决定它属于哪把尺。偏差按 `读数 - 偏差` 修正，修正后水深不为负。每把尺取一个候选、组合出全部偏差情形，每种情形各做一次完整 PAM 拟合，因此 `scenario_count` 为各尺候选数的乘积；超过 `max_scenarios` 时作业失败而非静默截断。审核员看到的 `holdout_p90_profile_distance` 取所有情形中的最差值，`/api/runs/{id}` 的 `report.scenarios` 逐情形列出偏差与指标。
+
+一只树池要生成清掏单，必须在**每一种**偏差情形下同时满足两条：
+- `profile_distance > profile_distance_limit`，即超出所属代表池的复测距离门槛；
+- `water_30min_mm > reference_water_30min_mm`，即本池半小时残水高于所属代表池。
+
+任一情形不满足都会在 `block_reasons` 里留下 `within_distance` 或 `not_above_reference`，并在 `blocked_scenarios` 列出具体挡住该池的情形编号。
+
+清掏单只在复核批准后才开：`POST /api/runs/{id}/cleanout-orders` 由 reviewer 调用，要求该作业已 `approve` 且最差情形仍通过交接门槛，然后在同一事务内为每只合格树池各建一单。查看用 `GET /api/runs/{id}/cleanout-orders` 或 `GET /api/cleanout-orders/{order_id}`，返回里带 `basis`（开单依据：审核人、输入 SHA-256、各情形偏差、距离与残水证据）和 `settleable_quantity`（可结工作量）。
+
+## 校尺更正、暂停与报工
+
+晚到的校尺更正针对整个雨次批次，因为同一批读数共用这些尺。先登记，再确认：
+- `POST /api/tree-basin-drainage-checks/{dataset_id}/calibrations` 登记 `gauge_id`、被更正的 `previous_offset_mm`、`corrected_offset_mm` 与说明，状态为 `pending`；
+- `POST /api/calibrations/{correction_id}/confirm` 由 reviewer 确认。确认后该尺锁到最新更正零点，其余情形数随之收缩。
+
+确认即触发：涉及雨次的所有已成功作业按**最新校尺**重算，开着的清掏单暂停，暂停期间拒绝新的报工。重算后若最差情形仍过门槛、且该池在每种情形仍合格，订单自动恢复（`resumed`）；否则保持 `paused` 并写明原因。`GET /api/runs/{id}/calibration` 显示最近一次更正的结果。
+
+报工用 `POST /api/cleanout-orders/{order_id}/work-reports`，提交 `quantity`（清掏工作量，单位为一池一停）。报工与校尺更正各自确认时都从同一 `cleanout_action_seq` 取号，因此并发的报工与更正按确认先后结算：暂停前已确认的量照结不追回，暂停后才报的工被拒。订单累加到 `planned_quantity` 后转 `settled`。开单、校尺确认与报工三处共用 PostgreSQL 咨询锁，避免校尺确认穿插在开单依据核对或并发报工之间。
+
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -67,15 +106,16 @@ curl --fail http://127.0.0.1:18297/api/auth/login \
 | `water_10min_mm` | 0–350 |
 | `water_30min_mm` | 0–350 |
 | `grate_cover_pct` | 0–100 |
+| `gauge_id` | 可选，水尺标识；缺省视为 `default` 尺 |
 
-调优字段为 `profile_count`。可查阅 `backend/src/domain/algorithm.py` 中的拟合、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。
+调优字段为 `profile_count`、`gauges`（每把尺的候选零点偏差）和 `max_scenarios`。可查阅 `backend/src/domain/algorithm.py` 与 `backend/src/domain/scenarios.py` 中的拟合、情形展开、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
+- `backend/src/domain/` 定义观测、算法、情形展开（`scenarios.py`）、清掏单状态（`order_state.py`）、复核门槛和样本。
 - `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
-- `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/migrations/` 保存数据库约束；`002_cleanout.sql` 增加校尺更正、清掏单、报工与事件表。角色、作业与订单状态及审核枚举同时见 `backend/src/enums.py`。
 
 本地开发可在宿主机运行 Python 3.11。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
 

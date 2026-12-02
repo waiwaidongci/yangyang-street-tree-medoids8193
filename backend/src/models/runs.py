@@ -55,6 +55,14 @@ def claim(conn):
     return job
 
 
+def revise(conn, run_id, report):
+    """Persist a report recomputed under the latest calibration; the run stays succeeded."""
+    return conn.execute(
+        """UPDATE runs SET report=%s WHERE id=%s AND state='succeeded'
+        RETURNING id""", (Jsonb(report), run_id),
+    ).fetchone()
+
+
 def finish(conn, run_id, claim_token, report, failure):
     state = "failed" if failure else "succeeded"
     payload = Jsonb(report) if report is not None else None
